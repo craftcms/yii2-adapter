@@ -4,22 +4,25 @@ declare(strict_types=1);
 
 namespace CraftCms\Yii2Adapter\LooseEnds;
 
-use Composer\InstalledVersions;
 use Craft;
 use craft\config\GeneralConfig as LegacyGeneralConfig;
 use craft\fs\bridge\LegacyFsFlysystemAdapter;
 use craft\mail\transportadapters\TransportAdapterInterface;
 use craft\web\twig\variables\Rebrand;
+use CraftCms\Cms\Asset\AssetTransformers;
+use CraftCms\Cms\Asset\Exceptions\AssetTransformException;
 use CraftCms\Cms\Cms;
 use CraftCms\Cms\Console\TerminalCommands;
 use CraftCms\Cms\Database\Table;
 use CraftCms\Cms\Edition;
 use CraftCms\Cms\Plugin\Plugins;
 use CraftCms\Cms\ProjectConfig\ProjectConfig;
+use CraftCms\Cms\Site\Data\Site;
 use CraftCms\Cms\Support\Api;
 use CraftCms\Cms\Support\Arr;
 use CraftCms\Cms\Support\CmsAssets;
 use CraftCms\Cms\Support\Env;
+use CraftCms\Cms\Support\Facades\Sites;
 use CraftCms\Cms\Support\File;
 use CraftCms\Cms\Support\Json;
 use CraftCms\Cms\Support\Str;
@@ -75,6 +78,7 @@ class LooseEndsChecks
             ...$this->configFiles(),
             ...$this->generalConfigSettings(),
             ...$this->legacyEnvVars(),
+            ...$this->siteBaseUrls(),
             ...$this->mailTransport(),
             ...$this->usageStorage(),
             ...$this->projectLayout(),
@@ -331,7 +335,13 @@ class LooseEndsChecks
                     $vars[$legacy] = sprintf('DB_PREFIX=%s', Str::finish((string)$value, '_'));
                 }
             } elseif ($value !== null && Env::get($replacement) === null) {
-                $vars[$legacy] = $replacement;
+                /**
+                 * `DB_CONNECTION` names a connection in `config/database.php`. Without that file, the adapter connects to
+                 * MariaDB servers with Laravel’s `mariadb` connection, so it should name the connection’s driver.
+                 */
+                $vars[$legacy] = $replacement === 'DB_CONNECTION'
+                    ? sprintf('DB_CONNECTION=%s', file_exists(config_path('database.php')) ? Config::get('database.default') : DB::connection()->getDriverName())
+                    : $replacement;
             }
         }
 
@@ -347,6 +357,40 @@ class LooseEndsChecks
                 t('Craft 5 environment variables are set.', category: 'yii2-adapter'),
                 t('Rename each one to its Laravel equivalent. Craft 5 added an underscore to the end of the table prefix, but `DB_PREFIX` is used as is, so include it there.', category: 'yii2-adapter'),
                 detail: collect($vars)->map(fn(string $new, string $old) => "`$old` → `$new`")->join(', '),
+            ),
+        ];
+    }
+
+    /**
+     * Finds sites whose base URL uses the `@web` alias, which only the adapter defines.
+     *
+     * @return list<Finding>
+     */
+    public function siteBaseUrls(): array
+    {
+        $sites = Sites::getAllSites(true)->filter(function(Site $site): bool {
+            // Resolve a leading environment variable, as its value can start with `@web` too.
+            $baseUrl = preg_replace_callback(
+                '/^\$\{?(\w+)}?/',
+                fn(array $match) => (string)Env::get($match[1]),
+                (string)$site->getBaseUrl(false),
+            );
+
+            return $baseUrl === '@web' || str_starts_with($baseUrl, '@web/');
+        });
+
+        if ($sites->isEmpty()) {
+            return [];
+        }
+
+        return [
+            $this->finding(
+                'config.web-alias-site-urls',
+                Section::Config,
+                Severity::Breaks,
+                t('Site base URLs use the `@web` alias.', category: 'yii2-adapter'),
+                t('Replace `@web` with an environment variable such as `$APP_URL`, as in `$APP_URL/fr/`, in Settings → Sites or in the environment variable that holds it.', category: 'yii2-adapter'),
+                detail: $sites->map(fn(Site $site) => sprintf('%s: `%s`', $site->getName(), $site->getBaseUrl(false)))->join("\n"),
             ),
         ];
     }
@@ -434,10 +478,10 @@ class LooseEndsChecks
         if (Edition::isAtLeast(Edition::Pro)) {
             $rebrand = app(Rebrand::class);
 
-            foreach (['icon' => 'cpIconPath', 'logo' => 'cpLogoPath'] as $type => $setting) {
+            foreach (['icon' => 'iconPath', 'logo' => 'logoPath'] as $type => $setting) {
                 $image = $type === 'icon' ? $rebrand->getIcon() : $rebrand->getLogo();
 
-                if ($image !== null && Cms::config()->$setting === $image->getPath()) {
+                if ($image !== null && Cms::config()->cp->$setting === $image->getPath()) {
                     $findings[] = $this->finding(
                         "layout.rebrand-$type",
                         Section::Config,
@@ -445,7 +489,7 @@ class LooseEndsChecks
                         $type === 'icon'
                             ? t('The control panel icon was uploaded in the control panel.', category: 'yii2-adapter')
                             : t('The control panel logo was uploaded in the control panel.', category: 'yii2-adapter'),
-                        t('Set the `{setting}` general config setting instead.', ['setting' => $setting], 'yii2-adapter'),
+                        t('Set the `{setting}` general config setting instead.', ['setting' => "cp.$setting"], 'yii2-adapter'),
                     );
                 }
             }
@@ -499,6 +543,40 @@ class LooseEndsChecks
                 t('Disks use the `{driver}` driver.', ['driver' => LegacyFsFlysystemAdapter::DISK_DRIVER], 'yii2-adapter'),
                 t('Give them a native Laravel disk driver.', category: 'yii2-adapter'),
                 detail: $bridgeDisks->join(', '),
+            );
+        }
+
+        // Volumes that don't choose a transformer use the default, which only stores transforms on the source disk when
+        // it uses the craft driver without an output disk. Like AssetTransformers::forVolume(), fall back to craft when the
+        // default can't be built.
+        $transformerConfig = Cms::config()->assets;
+        $default = $transformerConfig->defaultTransformer ?? 'craft';
+
+        try {
+            app(AssetTransformers::class)->transformer($default);
+        } catch (AssetTransformException) {
+            $default = 'craft';
+        }
+
+        $defaultTransformer = $transformerConfig->transformerConfig($default);
+        $defaultStoresOnSourceDisk = ($defaultTransformer['driver'] ?? null) === 'craft' && empty($defaultTransformer['outputDisk']);
+
+        $transformFilesystems = collect(app(ProjectConfig::class)->get(ProjectConfig::PATH_VOLUMES) ?? [])
+            ->filter(fn(mixed $volume) => is_array($volume)
+                && !empty($volume['transformFs'])
+                && $volume['transformFs'] !== ($volume['disk'] ?? $volume['fs'] ?? null)
+                && empty(Env::parse($volume['assetTransformer'] ?? null))
+                && !app(AssetTransformers::class)->diskChoosesTransformer((string) Env::parse($volume['disk'] ?? $volume['fs'] ?? '')))
+            ->mapWithKeys(fn(array $volume) => [(string) ($volume['handle'] ?? '') => (string) $volume['transformFs']]);
+
+        if ($transformFilesystems->isNotEmpty() && $defaultStoresOnSourceDisk) {
+            $findings[] = $this->finding(
+                'database.volume-transform-filesystems',
+                Section::Content,
+                Severity::ChangesBehavior,
+                t('Volumes store transforms on a separate Craft 5 transform filesystem, which Craft 6 ignores.', category: 'yii2-adapter'),
+                t('Set the `craft` transformer’s `outputDisk` in the `assets` general config setting to the disk that should hold transforms. If volumes need different transform disks, add another transformer with the `craft` driver for each one and choose it in the volume’s Asset Transformer setting. Use a `scoped` disk to keep a transform subpath.', category: 'yii2-adapter'),
+                detail: $transformFilesystems->map(fn(string $fs, string $volume) => "$volume → $fs")->join(', '),
             );
         }
 
@@ -771,21 +849,9 @@ class LooseEndsChecks
      */
     public function adapterDependents(): array
     {
-        $installedJson = dirname(new ReflectionClass(InstalledVersions::class)->getFileName()) . '/installed.json';
-
-        if (!is_file($installedJson)) {
-            return [];
-        }
-
-        try {
-            $installed = Json::decodeFromFile($installedJson);
-        } catch (Throwable) {
-            return [];
-        }
-
         $packages = [];
 
-        foreach ($installed['packages'] ?? $installed as $package) {
+        foreach ($this->ownership->installedPackages() as $package) {
             $name = $package['name'] ?? null;
 
             if (!is_string($name) || strtolower($name) === self::ADAPTER_PACKAGE) {
