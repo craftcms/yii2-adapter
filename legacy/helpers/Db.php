@@ -412,7 +412,7 @@ class Db
      *
      * @param mixed $orderBy
      * @return bool
-     * @since 5.11.6
+     * @since 5.12.0
      */
     public static function isSafeOrderBy(mixed $orderBy): bool
     {
@@ -617,11 +617,10 @@ class Db
                 $val = trim($val);
 
                 // This could be a LIKE condition
-                if ($operator === '=' || $operator === '!=') {
-                    $val = preg_replace('/^\*|(?<!\\\)\*$/', '%', $val, -1, $count);
-                    $like = (bool)$count;
-                } else {
-                    $like = false;
+                $like = ($operator === '=' || $operator === '!=') && preg_match('/^\*|(?<!\\\)\*$/', $val);
+                if ($like) {
+                    // Treat % as a literal character, like _
+                    $val = preg_replace('/^\*|(?<!\\\)\*$/', '%', preg_replace('/(?<!\\\)%/', '\\\%', $val));
                 }
 
                 // Unescape any asterisks and :empty:/:notempty:
